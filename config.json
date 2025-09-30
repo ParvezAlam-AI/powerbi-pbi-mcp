@@ -1,0 +1,9 @@
+{
+  "allowed_paths": [
+    "C:\\Users\\Parvez Alam\\Downloads"
+
+  ],
+  "max_file_size_mb": 500,
+  "max_sample_rows": 1000,
+  "temp_cleanup": true
+}
