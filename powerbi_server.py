@@ -11,11 +11,15 @@ import tempfile
 import shutil
 import logging
 import asyncio
+import struct
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 import traceback
 import pandas as pd
+
+
+
 
 # Official MCP imports - NO third-party MCP libraries
 from mcp.server import Server
@@ -117,7 +121,189 @@ class PowerBIAnalyzer:
         
         self.current_model = None
         self.extracted_path = None
-    
+
+    def _is_calendar_table(self, table_name: str, schema: List[Dict], dax_tables: List[Dict]) -> bool:
+        """Detect if a table is likely a calendar/date table"""
+        # Check table name patterns
+        calendar_keywords = ['calendar', 'date', 'dates', 'dimdate', 'time', 'periodo', 'calendario']
+        table_name_lower = table_name.lower()
+
+        if any(keyword in table_name_lower for keyword in calendar_keywords):
+            return True
+
+        # Check if table has date-related columns
+        date_columns = []
+        for schema_entry in schema:
+            if isinstance(schema_entry, dict):
+                if schema_entry.get('TableName') == table_name:
+                    col_name = schema_entry.get('ColumnName', '').lower()
+                    col_type = str(schema_entry.get('PandasDataType', '')).lower()
+
+                    if 'date' in col_name or 'time' in col_name or 'year' in col_name or 'month' in col_name or 'day' in col_name:
+                        date_columns.append(col_name)
+                    if 'datetime' in col_type or 'date' in col_type:
+                        date_columns.append(col_name)
+
+        # If table has 3+ date-related columns, likely a calendar table
+        if len(date_columns) >= 3:
+            return True
+
+        # Check DAX table expressions for calendar functions
+        for dax_table in dax_tables:
+            if isinstance(dax_table, dict):
+                dax_table_name = dax_table.get('TableName') or dax_table.get('Name')
+                if dax_table_name == table_name:
+                    expression = str(dax_table.get('Expression', '')).upper()
+                    calendar_functions = ['CALENDAR', 'CALENDARAUTO', 'ADDCOLUMNS', 'YEAR', 'MONTH', 'DAY']
+                    if any(func in expression for func in calendar_functions):
+                        return True
+
+        return False
+
+    def _safe_df_extract(self, df: pd.DataFrame, context: str) -> List[Dict[str, Any]]:
+        """Safely extract data from potentially corrupted DataFrame"""
+        try:
+            # Try column-by-column extraction to isolate dictionary validation issues
+            safe_records = []
+            for idx, row in df.iterrows():
+                safe_row = {}
+                for col in df.columns:
+                    try:
+                        value = row[col]
+                        # Handle potential serialization issues
+                        if pd.isna(value):
+                            safe_row[col] = None
+                        elif isinstance(value, (str, int, float, bool)):
+                            safe_row[col] = value
+                        else:
+                            safe_row[col] = str(value)
+                    except Exception as col_error:
+                        logger.warning(f"Column {col} extraction failed in {context}: {col_error}")
+                        safe_row[col] = f"<extraction_failed: {str(col_error)[:50]}>"
+                safe_records.append(safe_row)
+
+                # Limit extraction for performance
+                if len(safe_records) >= 100:
+                    logger.info(f"Limited {context} extraction to 100 records due to safety constraints")
+                    break
+
+            return safe_records
+        except Exception as e:
+            logger.error(f"Complete {context} extraction failed: {e}")
+            return [{"error": f"Failed to extract {context}: {str(e)}"}]
+
+    def _try_alternative_pbixray_load(self, file_path: str) -> Optional[Any]:
+        """Alternative pbixray loading strategies for corrupted files"""
+        alternative_strategies = [
+            # Strategy 1: Try with different parsing options if available
+            lambda path: self._pbixray_with_options(path, {"strict_validation": False}),
+            # Strategy 2: Try loading specific components only
+            lambda path: self._pbixray_minimal_load(path),
+            # Strategy 3: Try with older API methods if available
+            lambda path: self._pbixray_legacy_load(path)
+        ]
+
+        for strategy_num, strategy in enumerate(alternative_strategies, 1):
+            try:
+                logger.info(f"Trying alternative PBIXRay loading strategy {strategy_num}")
+                result = strategy(file_path)
+                if result is not None:
+                    logger.info(f"Alternative strategy {strategy_num} succeeded")
+                    return result
+            except Exception as e:
+                logger.warning(f"Alternative strategy {strategy_num} failed: {e}")
+
+        logger.error("All alternative PBIXRay loading strategies failed")
+        return None
+
+    def _pbixray_with_options(self, file_path: str, options: Dict[str, Any]) -> Optional[Any]:
+        """Try pbixray with specific options (if supported by version)"""
+        try:
+            # Check if pbixray supports additional options
+            if hasattr(pbixray, 'PBIXRay'):
+                # Most pbixray versions only accept file path
+                return pbixray.PBIXRay(file_path)
+        except Exception:
+            pass
+        return None
+
+    def _pbixray_minimal_load(self, file_path: str) -> Optional[Any]:
+        """Try minimal pbixray loading (basic metadata only)"""
+        try:
+            model = pbixray.PBIXRay(file_path)
+            # Test basic access to ensure it's working
+            _ = getattr(model, 'tables', [])
+            return model
+        except Exception:
+            pass
+        return None
+
+    def _pbixray_legacy_load(self, file_path: str) -> Optional[Any]:
+        """Try legacy pbixray loading methods"""
+        try:
+            # Some older versions might have different initialization
+            if hasattr(pbixray, 'load') or hasattr(pbixray, 'open'):
+                loader = getattr(pbixray, 'load', getattr(pbixray, 'open', None))
+                if loader:
+                    return loader(file_path)
+        except Exception:
+            pass
+        return None
+
+    def _manual_pbix_extraction(self, file_path: str) -> Dict[str, Any]:
+        """Manual PBIX file extraction as ultimate fallback"""
+        try:
+            manual_info = {
+                "success": True,
+                "extraction_method": "manual_zip_analysis",
+                "tables": [],
+                "files_found": [],
+                "data_model_files": []
+            }
+
+            if not self.extracted_path or not os.path.exists(self.extracted_path):
+                return {"success": False, "error": "No extracted path available for manual analysis"}
+
+            # Walk through extracted directory structure
+            for root, dirs, files in os.walk(self.extracted_path):
+                for file in files:
+                    file_path_full = os.path.join(root, file)
+                    rel_path = os.path.relpath(file_path_full, self.extracted_path)
+                    manual_info["files_found"].append(rel_path)
+
+                    # Look for DataModel files
+                    if "DataModel" in file or file.endswith(('.json', '.bim')):
+                        manual_info["data_model_files"].append(rel_path)
+
+                    # Try to extract table names from file structure
+                    if "Table" in file or "table" in file.lower():
+                        table_name = os.path.splitext(file)[0]
+                        if table_name not in manual_info["tables"]:
+                            manual_info["tables"].append(table_name)
+
+            # Try to read some text files for additional information
+            for data_file in manual_info["data_model_files"][:3]:  # Limit to first 3 files
+                try:
+                    full_path = os.path.join(self.extracted_path, data_file)
+                    if os.path.getsize(full_path) < 1024 * 1024:  # Only read files < 1MB
+                        with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+                            content = f.read()[:1000]  # First 1000 chars
+                            # Look for table references in the content
+                            if "table" in content.lower():
+                                lines = content.split('\n')
+                                for line in lines:
+                                    if "name" in line.lower() and "table" in line.lower():
+                                        manual_info["tables"].append(f"extracted_from_{data_file}")
+                                        break
+                except Exception as e:
+                    logger.debug(f"Could not read {data_file}: {e}")
+
+            return manual_info
+
+        except Exception as e:
+            logger.error(f"Manual extraction failed: {e}")
+            return {"success": False, "error": f"Manual extraction failed: {str(e)}"}
+
     async def validate_file(self, file_path: str) -> Dict[str, Any]:
         """Validate file access and properties"""
         try:
@@ -178,13 +364,20 @@ class PowerBIAnalyzer:
             else:  # .pbip
                 self.extracted_path = str(file_path.parent)
             
-            # Try loading with pbixray - FIXED: Use correct PBIXRay initialization
+            # ENHANCED: Try loading with pbixray with comprehensive error handling
             if PBIXRAY_AVAILABLE:
                 try:
                     self.current_model = pbixray.PBIXRay(str(file_path))
                     logger.info("Successfully loaded with PBIXRay")
+                except (ValueError, struct.error) as dict_error:
+                    logger.warning(f"PBIXRay dictionary/parquet validation error: {dict_error}")
+                    # Try alternative loading strategies
+                    self.current_model = self._try_alternative_pbixray_load(str(file_path))
+                except (ImportError, AttributeError) as api_error:
+                    logger.warning(f"PBIXRay API compatibility issue: {api_error}")
+                    self.current_model = None
                 except Exception as e:
-                    logger.warning(f"PBIXRay failed: {e}")
+                    logger.warning(f"PBIXRay general failure: {e}")
                     self.current_model = None
             
             # Collect file information
@@ -217,29 +410,45 @@ class PowerBIAnalyzer:
                 "success": True,
                 "pbixray_available": self.current_model is not None,
                 "tables": [],
+                "all_tables_detailed": [],  # NEW: Combined view with metadata
                 "dax_measures": [],
                 "relationships": [],
                 "dax_tables": [],
                 "dax_columns": [],
                 "schema": [],
-                "statistics": []
+                "statistics": [],
+                "calendar_tables": []  # NEW: Auto-detected calendar tables
             }
-            
+
             if self.current_model:
-                # FIXED: Use properties instead of methods
+                # ENHANCED: Get all base tables first
+                all_table_names = set()
+                regular_tables = []
+
                 try:
-                    # Get tables - property access
-                    model_info["tables"] = self.current_model.tables
-                    logger.info(f"Found {len(model_info['tables'])} tables")
+                    # Get regular tables - property access with validation
+                    tables = getattr(self.current_model, 'tables', [])
+                    if isinstance(tables, (list, tuple)):
+                        regular_tables = list(tables)
+                    elif hasattr(tables, 'tolist'):
+                        regular_tables = tables.tolist()
+                    all_table_names.update(regular_tables)
+                    logger.info(f"Found {len(regular_tables)} regular tables")
                 except Exception as e:
                     logger.warning(f"Failed to get tables: {e}")
-                    model_info["tables"] = []
+                    regular_tables = []
                 
                 try:
-                    # Get DAX measures - property access, returns DataFrame
-                    dax_measures_df = self.current_model.dax_measures
-                    if isinstance(dax_measures_df, pd.DataFrame) and not dax_measures_df.empty:
-                        model_info["dax_measures"] = dax_measures_df.to_dict('records')
+                    # Get DAX measures - enhanced error handling for dictionary validation
+                    dax_measures_df = getattr(self.current_model, 'dax_measures', None)
+                    if dax_measures_df is not None and isinstance(dax_measures_df, pd.DataFrame) and not dax_measures_df.empty:
+                        # Handle potential parquet/dictionary validation issues
+                        try:
+                            model_info["dax_measures"] = dax_measures_df.to_dict('records')
+                        except (ValueError, struct.error, KeyError) as dict_error:
+                            logger.warning(f"Dictionary validation error in DAX measures: {dict_error}")
+                            # Fallback: try column-by-column extraction
+                            model_info["dax_measures"] = self._safe_df_extract(dax_measures_df, "DAX measures")
                     else:
                         model_info["dax_measures"] = []
                     logger.info(f"Found {len(model_info['dax_measures'])} DAX measures")
@@ -248,10 +457,14 @@ class PowerBIAnalyzer:
                     model_info["dax_measures"] = []
                 
                 try:
-                    # Get relationships - property access, returns DataFrame
-                    relationships_df = self.current_model.relationships
-                    if isinstance(relationships_df, pd.DataFrame) and not relationships_df.empty:
-                        model_info["relationships"] = relationships_df.to_dict('records')
+                    # Get relationships - enhanced error handling
+                    relationships_df = getattr(self.current_model, 'relationships', None)
+                    if relationships_df is not None and isinstance(relationships_df, pd.DataFrame) and not relationships_df.empty:
+                        try:
+                            model_info["relationships"] = relationships_df.to_dict('records')
+                        except (ValueError, struct.error, KeyError) as dict_error:
+                            logger.warning(f"Dictionary validation error in relationships: {dict_error}")
+                            model_info["relationships"] = self._safe_df_extract(relationships_df, "relationships")
                     else:
                         model_info["relationships"] = []
                     logger.info(f"Found {len(model_info['relationships'])} relationships")
@@ -260,16 +473,37 @@ class PowerBIAnalyzer:
                     model_info["relationships"] = []
                 
                 try:
-                    # Get DAX tables - property access
-                    dax_tables_df = self.current_model.dax_tables
-                    if isinstance(dax_tables_df, pd.DataFrame) and not dax_tables_df.empty:
-                        model_info["dax_tables"] = dax_tables_df.to_dict('records')
+                    # ENHANCED: Get DAX calculated tables with error handling
+                    dax_tables_df = getattr(self.current_model, 'dax_tables', None)
+                    calculated_table_names = []
+
+                    if dax_tables_df is not None and isinstance(dax_tables_df, pd.DataFrame) and not dax_tables_df.empty:
+                        try:
+                            model_info["dax_tables"] = dax_tables_df.to_dict('records')
+                            # Extract table names from DAX tables
+                            if 'TableName' in dax_tables_df.columns:
+                                calculated_table_names = dax_tables_df['TableName'].unique().tolist()
+                            elif 'Name' in dax_tables_df.columns:
+                                calculated_table_names = dax_tables_df['Name'].unique().tolist()
+                        except (ValueError, struct.error, KeyError) as dict_error:
+                            logger.warning(f"Dictionary validation error in DAX tables: {dict_error}")
+                            model_info["dax_tables"] = self._safe_df_extract(dax_tables_df, "DAX tables")
+                            # Try to extract names from safe extraction
+                            for rec in model_info["dax_tables"]:
+                                if isinstance(rec, dict):
+                                    name = rec.get('TableName') or rec.get('Name')
+                                    if name:
+                                        calculated_table_names.append(name)
                     else:
                         model_info["dax_tables"] = []
-                    logger.info(f"Found {len(model_info['dax_tables'])} DAX calculated tables")
+
+                    # Add calculated table names to all tables
+                    all_table_names.update(calculated_table_names)
+                    logger.info(f"Found {len(calculated_table_names)} DAX calculated tables")
                 except Exception as e:
                     logger.warning(f"Failed to get DAX tables: {e}")
                     model_info["dax_tables"] = []
+                    calculated_table_names = []
                 
                 try:
                     # Get DAX columns - property access
@@ -284,17 +518,77 @@ class PowerBIAnalyzer:
                     model_info["dax_columns"] = []
                 
                 try:
-                    # Get schema - property access
-                    schema_df = self.current_model.schema
-                    if isinstance(schema_df, pd.DataFrame) and not schema_df.empty:
-                        model_info["schema"] = schema_df.to_dict('records')
+                    # Get schema - enhanced error handling
+                    schema_df = getattr(self.current_model, 'schema', None)
+                    if schema_df is not None and isinstance(schema_df, pd.DataFrame) and not schema_df.empty:
+                        try:
+                            model_info["schema"] = schema_df.to_dict('records')
+                        except (ValueError, struct.error, KeyError) as dict_error:
+                            logger.warning(f"Dictionary validation error in schema: {dict_error}")
+                            model_info["schema"] = self._safe_df_extract(schema_df, "schema")
                     else:
                         model_info["schema"] = []
                     logger.info(f"Found schema with {len(model_info['schema'])} entries")
                 except Exception as e:
                     logger.warning(f"Failed to get schema: {e}")
                     model_info["schema"] = []
-            
+
+                # NEW: Build comprehensive table list with metadata
+                model_info["tables"] = sorted(list(all_table_names))
+
+                # NEW: Create detailed table information combining all sources
+                for table_name in all_table_names:
+                    table_detail = {
+                        "name": table_name,
+                        "type": "unknown",
+                        "is_calculated": table_name in calculated_table_names,
+                        "is_calendar": False,
+                        "has_relationships": False,
+                        "related_tables": []
+                    }
+
+                    # Determine table type
+                    if table_name in calculated_table_names:
+                        table_detail["type"] = "calculated"
+                    elif table_name in regular_tables:
+                        table_detail["type"] = "regular"
+
+                    # Check for calendar indicators
+                    if self._is_calendar_table(table_name, model_info["schema"], model_info["dax_tables"]):
+                        table_detail["is_calendar"] = True
+                        model_info["calendar_tables"].append(table_name)
+
+                    # Find relationships for this table
+                    for rel in model_info["relationships"]:
+                        if isinstance(rel, dict):
+                            from_table = rel.get('FromTable') or rel.get('from_table') or rel.get('Table')
+                            to_table = rel.get('ToTable') or rel.get('to_table') or rel.get('RelatedTable')
+
+                            if from_table == table_name or to_table == table_name:
+                                table_detail["has_relationships"] = True
+                                related = to_table if from_table == table_name else from_table
+                                if related and related not in table_detail["related_tables"]:
+                                    table_detail["related_tables"].append(related)
+
+                    model_info["all_tables_detailed"].append(table_detail)
+
+                logger.info(f"Total tables (regular + calculated): {len(all_table_names)}")
+                logger.info(f"Calendar tables detected: {len(model_info['calendar_tables'])}")
+            else:
+                # FALLBACK: If pbixray completely failed, try manual extraction
+                logger.info("Using manual extraction fallback")
+                manual_extraction = self._manual_pbix_extraction(str(self.current_file))
+                if manual_extraction.get("success"):
+                    model_info["tables"] = manual_extraction.get("tables", [])
+                    model_info["extraction_method"] = "manual_fallback"
+                    model_info["manual_analysis"] = {
+                        "files_found": len(manual_extraction.get("files_found", [])),
+                        "data_model_files": manual_extraction.get("data_model_files", [])
+                    }
+                else:
+                    model_info["extraction_method"] = "failed"
+                    model_info["error"] = "Both pbixray and manual extraction failed"
+
             return model_info
             
         except Exception as e:
@@ -337,24 +631,40 @@ class PowerBIAnalyzer:
                     
                     table_details = []
                     
-                    # Group schema by table name
-                    if isinstance(schema_df, pd.DataFrame) and not schema_df.empty:
-                        schema_grouped = schema_df.groupby('TableName') if 'TableName' in schema_df.columns else {}
-                        
+                    # FIXED: Group schema by table name - avoid truth value ambiguous error
+                    if isinstance(schema_df, pd.DataFrame) and not schema_df.empty and 'TableName' in schema_df.columns:
+                        # Use direct filtering instead of groupby to avoid truth value issues
                         for table in tables_list:
                             try:
-                                if hasattr(schema_grouped, 'get_group'):
-                                    table_schema = schema_grouped.get_group(table)
-                                    columns_info = table_schema[['ColumnName', 'PandasDataType']].to_dict('records') if 'ColumnName' in table_schema.columns else []
+                                # Direct DataFrame filtering - safer than groupby operations
+                                table_mask = schema_df['TableName'] == table
+                                table_schema = schema_df[table_mask]
+
+                                if not table_schema.empty:
+                                    # Safe column extraction with error handling
+                                    required_cols = ['ColumnName', 'PandasDataType']
+                                    available_cols = [col for col in required_cols if col in table_schema.columns]
+
+                                    if available_cols:
+                                        try:
+                                            columns_info = table_schema[available_cols].to_dict('records')
+                                        except (ValueError, struct.error, KeyError) as dict_error:
+                                            logger.warning(f"Dictionary validation error for table {table}: {dict_error}")
+                                            # Fallback: extract column names only
+                                            columns_info = [{"ColumnName": col, "DataType": "unknown"}
+                                                          for col in table_schema.get('ColumnName', []) if pd.notna(col)]
+                                    else:
+                                        columns_info = []
                                 else:
                                     columns_info = []
-                                
+
                                 table_details.append({
                                     "name": table,
                                     "column_count": len(columns_info),
                                     "columns": columns_info[:10] if len(columns_info) > 10 else columns_info  # First 10 columns
                                 })
                             except Exception as e:
+                                logger.warning(f"Error processing table {table}: {e}")
                                 table_details.append({
                                     "name": table,
                                     "error": str(e)
@@ -385,21 +695,29 @@ class PowerBIAnalyzer:
             return {"success": False, "error": "PBIXRay required for Power Query analysis"}
         
         try:
-            power_query_df = self.current_model.power_query
-            m_parameters_df = self.current_model.m_parameters
-            
+            power_query_df = getattr(self.current_model, 'power_query', None)
+            m_parameters_df = getattr(self.current_model, 'm_parameters', None)
+
             result = {
                 "success": True,
                 "power_query": [],
                 "m_parameters": []
             }
-            
-            if isinstance(power_query_df, pd.DataFrame) and not power_query_df.empty:
-                result["power_query"] = power_query_df.to_dict('records')
-            
-            if isinstance(m_parameters_df, pd.DataFrame) and not m_parameters_df.empty:
-                result["m_parameters"] = m_parameters_df.to_dict('records')
-            
+
+            if power_query_df is not None and isinstance(power_query_df, pd.DataFrame) and not power_query_df.empty:
+                try:
+                    result["power_query"] = power_query_df.to_dict('records')
+                except (ValueError, struct.error, KeyError) as dict_error:
+                    logger.warning(f"Dictionary validation error in power query: {dict_error}")
+                    result["power_query"] = self._safe_df_extract(power_query_df, "power query")
+
+            if m_parameters_df is not None and isinstance(m_parameters_df, pd.DataFrame) and not m_parameters_df.empty:
+                try:
+                    result["m_parameters"] = m_parameters_df.to_dict('records')
+                except (ValueError, struct.error, KeyError) as dict_error:
+                    logger.warning(f"Dictionary validation error in M parameters: {dict_error}")
+                    result["m_parameters"] = self._safe_df_extract(m_parameters_df, "M parameters")
+
             return result
             
         except Exception as e:
@@ -419,27 +737,36 @@ class PowerBIAnalyzer:
                 "statistics": []
             }
             
-            # Get metadata
+            # Get metadata with enhanced error handling
             try:
-                metadata = self.current_model.metadata
-                if isinstance(metadata, pd.DataFrame) and not metadata.empty:
-                    result["metadata"] = metadata.to_dict('records')
-                elif metadata:
-                    result["metadata"] = metadata
+                metadata = getattr(self.current_model, 'metadata', None)
+                if metadata is not None:
+                    if isinstance(metadata, pd.DataFrame) and not metadata.empty:
+                        try:
+                            result["metadata"] = metadata.to_dict('records')
+                        except (ValueError, struct.error, KeyError) as dict_error:
+                            logger.warning(f"Dictionary validation error in metadata: {dict_error}")
+                            result["metadata"] = self._safe_df_extract(metadata, "metadata")
+                    elif metadata:
+                        result["metadata"] = metadata
             except Exception as e:
                 logger.warning(f"Failed to get metadata: {e}")
-            
+
             # Get model size
             try:
-                result["size"] = self.current_model.size
+                result["size"] = getattr(self.current_model, 'size', 0)
             except Exception as e:
                 logger.warning(f"Failed to get model size: {e}")
-            
-            # Get statistics
+
+            # Get statistics with enhanced error handling
             try:
-                statistics_df = self.current_model.statistics
-                if isinstance(statistics_df, pd.DataFrame) and not statistics_df.empty:
-                    result["statistics"] = statistics_df.to_dict('records')
+                statistics_df = getattr(self.current_model, 'statistics', None)
+                if statistics_df is not None and isinstance(statistics_df, pd.DataFrame) and not statistics_df.empty:
+                    try:
+                        result["statistics"] = statistics_df.to_dict('records')
+                    except (ValueError, struct.error, KeyError) as dict_error:
+                        logger.warning(f"Dictionary validation error in statistics: {dict_error}")
+                        result["statistics"] = self._safe_df_extract(statistics_df, "statistics")
             except Exception as e:
                 logger.warning(f"Failed to get statistics: {e}")
             
@@ -452,7 +779,7 @@ class PowerBIAnalyzer:
 # Initialize components
 config = PowerBIConfig()
 analyzer = PowerBIAnalyzer(config)
-server = Server("powerbi-analyzer")
+server = Server("powerbi-analyzer-pa1")
 
 # Tool definitions with proper schemas
 @server.list_tools()
@@ -531,6 +858,15 @@ async def list_tools() -> List[Tool]:
                 "properties": {},
                 "additionalProperties": False
             }
+        ),
+        Tool(
+            name="manual_extraction",
+            description="Perform manual PBIX file analysis when pbixray fails (fallback method)",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False
+            }
         )
     ]
 
@@ -602,22 +938,47 @@ async def call_tool(name: str, arguments: dict) -> List[TextContent]:
 """
                 if result["pbixray_available"]:
                     tables = result.get("tables", [])
+                    all_tables_detailed = result.get("all_tables_detailed", [])
                     dax_measures = result.get("dax_measures", [])
                     relationships = result.get("relationships", [])
                     dax_tables = result.get("dax_tables", [])
                     dax_columns = result.get("dax_columns", [])
-                    
-                    response += f"""📋 **Tables ({len(tables)}):**"""
-                    if tables:
+                    calendar_tables = result.get("calendar_tables", [])
+
+                    # Count table types
+                    regular_count = sum(1 for t in all_tables_detailed if t.get('type') == 'regular')
+                    calculated_count = sum(1 for t in all_tables_detailed if t.get('type') == 'calculated')
+
+                    response += f"""📋 **Tables Overview:**
+• **Total Tables:** {len(tables)}
+• **Regular Tables:** {regular_count}
+• **Calculated Tables:** {calculated_count}
+• **Calendar Tables:** {len(calendar_tables)}
+
+📊 **All Tables (with type):**"""
+                    if all_tables_detailed:
                         response += "\n"
-                        for i, table in enumerate(tables[:15], 1):
-                            response += f"   {i:2d}. {table}\n"
-                        if len(tables) > 15:
-                            response += f"   ... and {len(tables) - 15} more tables\n"
+                        for i, table_detail in enumerate(sorted(all_tables_detailed, key=lambda x: x['name'])[:20], 1):
+                            name = table_detail['name']
+                            t_type = table_detail['type']
+                            is_calc = "🧮" if table_detail['is_calculated'] else ""
+                            is_cal = "📅" if table_detail['is_calendar'] else ""
+                            has_rel = "🔗" if table_detail['has_relationships'] else ""
+                            type_label = f"[{t_type}]" if t_type != "unknown" else ""
+                            response += f"   {i:2d}. {name} {type_label} {is_calc}{is_cal}{has_rel}\n"
+                        if len(all_tables_detailed) > 20:
+                            response += f"   ... and {len(all_tables_detailed) - 20} more tables\n"
                     else:
                         response += " None found\n"
-                    
+
+                    if calendar_tables:
+                        response += f"""
+📅 **Calendar Tables Detected:**"""
+                        for cal_table in calendar_tables:
+                            response += f"\n   • {cal_table}"
+
                     response += f"""
+
 📏 **DAX Measures ({len(dax_measures)}):**"""
                     if dax_measures:
                         response += "\n"
@@ -629,12 +990,25 @@ async def call_tool(name: str, arguments: dict) -> List[TextContent]:
                             response += f"   ... and {len(dax_measures) - 10} more measures\n"
                     else:
                         response += " None found\n"
-                    
+
                     response += f"""
-🔗 **Relationships:** {len(relationships)} found
-🧮 **Calculated Tables:** {len(dax_tables)} found
+🔗 **Relationships:** {len(relationships)} found"""
+
+                    if relationships:
+                        response += "\n"
+                        for i, rel in enumerate(relationships[:10], 1):
+                            from_table = rel.get('FromTable') or rel.get('from_table') or rel.get('Table', 'Unknown')
+                            to_table = rel.get('ToTable') or rel.get('to_table') or rel.get('RelatedTable', 'Unknown')
+                            from_col = rel.get('FromColumn') or rel.get('from_column') or rel.get('Column', '')
+                            to_col = rel.get('ToColumn') or rel.get('to_column') or rel.get('RelatedColumn', '')
+                            response += f"   {i:2d}. {from_table}[{from_col}] → {to_table}[{to_col}]\n"
+                        if len(relationships) > 10:
+                            response += f"   ... and {len(relationships) - 10} more relationships\n"
+
+                    response += f"""
 📊 **Calculated Columns:** {len(dax_columns)} found
 
+💡 **Legend:** 🧮=Calculated 📅=Calendar 🔗=Has Relationships
 💡 **Next:** Use `get_table_info("TableName")` for detailed table analysis"""
                 else:
                     response += "⚠️ **Limited analysis available** (PBIXRay not loaded)"
@@ -807,7 +1181,42 @@ async def call_tool(name: str, arguments: dict) -> List[TextContent]:
 • **PBIXRay:** {'✅ Available' if PBIXRAY_AVAILABLE else '❌ Not installed'}
 
 📝 **Config File:** {config.config_file}"""
-            
+
+        elif name == "manual_extraction":
+            if not analyzer.current_file:
+                response = "❌ **No file loaded.** Use `load_powerbi_file()` first."
+            else:
+                result = analyzer._manual_pbix_extraction(str(analyzer.current_file))
+
+                if result["success"]:
+                    response = f"""🔧 **Manual PBIX Extraction Results**
+
+📊 **Extraction Method:** {result['extraction_method']}
+
+📋 **Tables Found ({len(result['tables'])}):**"""
+                    if result["tables"]:
+                        for i, table in enumerate(result["tables"], 1):
+                            response += f"\n   {i:2d}. {table}"
+                    else:
+                        response += " None found"
+
+                    response += f"""
+
+📁 **File Structure:**
+• **Total Files:** {len(result['files_found'])}
+• **Data Model Files:** {len(result['data_model_files'])}
+
+🗂️ **Data Model Files Found:**"""
+                    if result["data_model_files"]:
+                        for file in result["data_model_files"][:10]:
+                            response += f"\n   • {file}"
+                    else:
+                        response += " None found"
+
+                    response += "\n\n💡 **Note:** This is a fallback analysis when pbixray fails. Results may be limited."
+                else:
+                    response = f"❌ **Manual extraction failed:** {result.get('error', 'Unknown error')}"
+
         else:
             response = f"❌ **Unknown tool:** {name}"
             
